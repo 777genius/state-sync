@@ -253,18 +253,36 @@ export function createIndexedDBBackend<T>(
 
   const metadataKey = `${recordKey}:metadata`;
 
+  // Successful requests are provisional until their transaction commits.
+  // Use one terminal observation for all writes, including multi-record saves.
+  function writeTransaction(db: IDBDatabase, write: (store: IDBObjectStore) => void): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      let synchronousFailure: unknown;
+      tx.oncomplete = () => resolve();
+      tx.onabort = () =>
+        reject(synchronousFailure ?? tx.error ?? new DOMException('Transaction aborted', 'AbortError'));
+      try {
+        write(tx.objectStore(storeName));
+      } catch (error) {
+        synchronousFailure = error;
+        // A later synchronous request failure must not commit an earlier put.
+        try {
+          tx.abort();
+        } catch {
+          reject(error);
+        }
+      }
+    });
+  }
+
   return {
     async save(snapshot: SnapshotEnvelope<T>): Promise<void> {
       return withRetry(async () => {
         const db = await openDB();
 
-        return new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(storeName, 'readwrite');
-          const store = tx.objectStore(storeName);
-          const request = store.put(snapshot, recordKey);
-
-          request.onerror = () => reject(request.error);
-          request.onsuccess = () => resolve();
+        return writeTransaction(db, (store) => {
+          store.put(snapshot, recordKey);
         });
       });
     },
@@ -290,24 +308,9 @@ export function createIndexedDBBackend<T>(
       return withRetry(async () => {
         const db = await openDB();
 
-        return new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(storeName, 'readwrite');
-          const store = tx.objectStore(storeName);
-
-          // Delete both snapshot and metadata
-          const request1 = store.delete(recordKey);
-          const request2 = store.delete(metadataKey);
-
-          let completed = 0;
-          const checkComplete = () => {
-            completed++;
-            if (completed === 2) resolve();
-          };
-
-          request1.onerror = () => reject(request1.error);
-          request1.onsuccess = checkComplete;
-          request2.onerror = () => reject(request2.error);
-          request2.onsuccess = checkComplete;
+        return writeTransaction(db, (store) => {
+          store.delete(recordKey);
+          store.delete(metadataKey);
         });
       });
     },
@@ -316,33 +319,9 @@ export function createIndexedDBBackend<T>(
       return withRetry(async () => {
         const db = await openDB();
 
-        return new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(storeName, 'readwrite');
-          const store = tx.objectStore(storeName);
-
-          // Store snapshot and metadata separately for atomic access
-          const request1 = store.put(data.snapshot, recordKey);
-          const request2 = store.put(data.metadata, metadataKey);
-
-          let completed = 0;
-          let hasError = false;
-
-          const checkComplete = () => {
-            completed++;
-            if (completed === 2 && !hasError) resolve();
-          };
-
-          const handleError = (error: DOMException | null) => {
-            if (!hasError) {
-              hasError = true;
-              reject(error);
-            }
-          };
-
-          request1.onerror = () => handleError(request1.error);
-          request1.onsuccess = checkComplete;
-          request2.onerror = () => handleError(request2.error);
-          request2.onsuccess = checkComplete;
+        return writeTransaction(db, (store) => {
+          store.put(data.snapshot, recordKey);
+          store.put(data.metadata, metadataKey);
         });
       });
     },
