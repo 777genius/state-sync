@@ -724,6 +724,53 @@ describe('createRevisionSync', () => {
   });
 
   describe('concurrent coalescing (manual + invalidation)', () => {
+    it('awaits the trailing manual refresh rather than acknowledging a queued request', async () => {
+      let releaseFirst!: () => void;
+      let releaseSecond!: () => void;
+      let enteredFirst!: () => void;
+      let enteredSecond!: () => void;
+      const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+      const secondGate = new Promise<void>(resolve => { releaseSecond = resolve; });
+      const firstEntered = new Promise<void>(resolve => { enteredFirst = resolve; });
+      const secondEntered = new Promise<void>(resolve => { enteredSecond = resolve; });
+      let fetches = 0;
+      const transport = new InMemoryTransport<string>();
+      const applied: SnapshotEnvelope<string>[] = [];
+      const handle = createRevisionSync({
+        topic: 'test',
+        subscriber: transport,
+        provider: {
+          async getSnapshot() {
+            const revision = ++fetches;
+            if (revision === 2) { enteredFirst(); await firstGate; }
+            if (revision === 3) { enteredSecond(); await secondGate; }
+            return { revision: r(String(revision)), data: 'v' + revision };
+          },
+        },
+        applier: { apply: snapshot => { applied.push(snapshot); } },
+      });
+      await handle.start();
+      try {
+        const first = handle.refresh();
+        await firstEntered;
+        let joined = false;
+        const second = handle.refresh().then(() => { joined = true; });
+        await Promise.resolve();
+        expect(joined).toBe(false);
+        releaseFirst();
+        await secondEntered;
+        expect(joined).toBe(false);
+        releaseSecond();
+        await Promise.all([first, second]);
+        expect(applied.map(value => value.revision)).toEqual([r('1'), r('2'), r('3')]);
+        expect(fetches).toBe(3);
+      } finally {
+        releaseFirst();
+        releaseSecond();
+        handle.stop();
+      }
+    });
+
     it('manual refresh + invalidation during in-flight → at most 2 getSnapshot calls', async () => {
       const { transport, applier } = setup('v1');
       const getSnapshotSpy = vi.spyOn(transport, 'getSnapshot');

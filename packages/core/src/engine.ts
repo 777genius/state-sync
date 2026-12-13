@@ -137,6 +137,7 @@ export interface RevisionSyncHandle {
    *
    * Concurrent calls are coalesced: if a refresh is already in flight,
    * the new request is queued and executed once the current one completes.
+   * All joined callers await the actual refresh flight, including its trailing cycle.
    * If the handle is stopped, this is a no-op.
    *
    * @throws If the snapshot fetch or apply fails.
@@ -200,7 +201,7 @@ export function createRevisionSync<T>(options: RevisionSyncOptions<T>): Revision
   let unsubscribe: Unsubscribe | null = null;
   let started = false;
   let stopped = false;
-  let refreshInFlight = false;
+  let refreshFlight: Promise<void> | undefined;
   let refreshQueued = false;
   let throttledHandler: ThrottledHandler | null = null;
 
@@ -219,85 +220,91 @@ export function createRevisionSync<T>(options: RevisionSyncOptions<T>): Revision
     }
   }
 
-  async function refresh(): Promise<void> {
+  function refresh(): Promise<void> {
     if (stopped) {
       logger?.debug('[state-sync] refresh skipped (stopped)', { topic });
-      return;
+      return Promise.resolve();
     }
-    if (refreshInFlight) {
+    if (refreshFlight) {
       logger?.debug('[state-sync] refresh coalesced (in-flight)', { topic });
       refreshQueued = true;
-      return;
+      return refreshFlight;
     }
 
     logger?.debug('[state-sync] refresh started', { topic });
+    // Publish the flight before invoking any caller-controlled provider.
+    const flight = Promise.resolve().then(runRefresh);
+    refreshFlight = flight;
+    const clear = () => {
+      if (refreshFlight === flight) refreshFlight = undefined;
+    };
+    void flight.then(clear, clear);
+    return flight;
+  }
 
-    refreshInFlight = true;
-    try {
-      do {
-        refreshQueued = false;
-        let alreadyEmitted = false;
+  async function runRefresh(): Promise<void> {
+    if (stopped) return;
+    do {
+      refreshQueued = false;
+      let alreadyEmitted = false;
+      try {
+        let envelope: { revision: unknown; data: unknown };
         try {
-          let envelope: { revision: unknown; data: unknown };
-          try {
-            envelope = await provider.getSnapshot();
-          } catch (err) {
-            emitError('getSnapshot', err, { localRevision });
-            alreadyEmitted = true;
-            throw err;
-          }
-
-          const rawSnapshotRevision = (envelope as unknown as { revision?: unknown }).revision;
-          if (!isCanonicalRevision(rawSnapshotRevision)) {
-            const err = new Error(`Non-canonical snapshot revision: "${envelope.revision}"`);
-            emitError('protocol', err, {
-              localRevision,
-              snapshotRevision:
-                typeof (envelope as unknown as { revision?: unknown }).revision === 'string'
-                  ? ((envelope as unknown as { revision?: string }).revision as Revision)
-                  : undefined,
-            });
-            alreadyEmitted = true;
-            throw err;
-          }
-          const snapshotRevision = rawSnapshotRevision;
-
-          if (stopped) break;
-
-          if (!hasAppliedSnapshot || compareRevisions(snapshotRevision, localRevision) > 0) {
-            if (stopped) break;
-            try {
-              await applier.apply({ revision: snapshotRevision, data: envelope.data as T });
-            } catch (err) {
-              emitError('apply', err, {
-                localRevision,
-                snapshotRevision,
-              });
-              alreadyEmitted = true;
-              throw err;
-            }
-            if (!stopped) {
-              hasAppliedSnapshot = true;
-              localRevision = snapshotRevision;
-              logger?.debug('[state-sync] applied snapshot', { topic, revision: snapshotRevision });
-            }
-          } else {
-            logger?.debug('[state-sync] snapshot skipped (not newer)', {
-              topic,
-              snapshotRevision,
-              localRevision,
-            });
-          }
+          envelope = await provider.getSnapshot();
         } catch (err) {
-          if (!alreadyEmitted) {
-            emitError('refresh', err);
-          }
+          emitError('getSnapshot', err, { localRevision });
+          alreadyEmitted = true;
           throw err;
         }
-      } while (refreshQueued && !stopped);
-    } finally {
-      refreshInFlight = false;
-    }
+
+        const rawSnapshotRevision = (envelope as unknown as { revision?: unknown }).revision;
+        if (!isCanonicalRevision(rawSnapshotRevision)) {
+          const err = new Error(`Non-canonical snapshot revision: "${envelope.revision}"`);
+          emitError('protocol', err, {
+            localRevision,
+            snapshotRevision:
+              typeof (envelope as unknown as { revision?: unknown }).revision === 'string'
+                ? ((envelope as unknown as { revision?: string }).revision as Revision)
+                : undefined,
+          });
+          alreadyEmitted = true;
+          throw err;
+        }
+        const snapshotRevision = rawSnapshotRevision;
+
+        if (stopped) break;
+
+        if (!hasAppliedSnapshot || compareRevisions(snapshotRevision, localRevision) > 0) {
+          if (stopped) break;
+          try {
+            await applier.apply({ revision: snapshotRevision, data: envelope.data as T });
+          } catch (err) {
+            emitError('apply', err, {
+              localRevision,
+              snapshotRevision,
+            });
+            alreadyEmitted = true;
+            throw err;
+          }
+          if (!stopped) {
+            hasAppliedSnapshot = true;
+            localRevision = snapshotRevision;
+            logger?.debug('[state-sync] applied snapshot', { topic, revision: snapshotRevision });
+          }
+        } else {
+          logger?.debug('[state-sync] snapshot skipped (not newer)', {
+            topic,
+            snapshotRevision,
+            localRevision,
+          });
+        }
+      } catch (err) {
+        if (!alreadyEmitted) {
+          emitError('refresh', err);
+        }
+        throw err;
+      }
+    } while (refreshQueued && !stopped);
   }
 
   function handleInvalidation(event: InvalidationEvent): void {
