@@ -383,7 +383,14 @@ export function createRevisionSync<T>(options: RevisionSyncOptions<T>): Revision
       }, throttling);
 
       try {
-        unsubscribe = await subscriber.subscribe(handleInvalidation);
+        const subscription = await subscriber.subscribe(handleInvalidation);
+        // stop() may have run while the transport was still subscribing.
+        // Release that exact late subscription instead of publishing a new owner.
+        if (stopped) {
+          subscription();
+          return;
+        }
+        unsubscribe = subscription;
         logger?.debug('[state-sync] subscribed', { topic });
       } catch (err) {
         started = false;

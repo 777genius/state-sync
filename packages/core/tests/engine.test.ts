@@ -334,6 +334,29 @@ describe('createRevisionSync', () => {
   });
 
   describe('stop quiescence', () => {
+    it('releases a subscription that arrives after stop without fetching a snapshot', async () => {
+      let resolveSubscription!: (unsubscribe: () => void) => void;
+      const subscription = new Promise<() => void>((resolve) => {
+        resolveSubscription = resolve;
+      });
+      const unsubscribe = vi.fn();
+      const getSnapshot = vi.fn(async () => ({ revision: r('1'), data: 'x' }));
+      const handle = createRevisionSync({
+        topic: 'test',
+        subscriber: { subscribe: () => subscription },
+        provider: { getSnapshot },
+        applier: { apply: vi.fn() },
+      });
+
+      const starting = handle.start();
+      handle.stop();
+      resolveSubscription(unsubscribe);
+      await starting;
+      handle.stop();
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+      expect(getSnapshot).not.toHaveBeenCalled();
+    });
+
     it('does not apply snapshot after stop', async () => {
       const { transport, applied, errors, applier } = setup('v1');
 
