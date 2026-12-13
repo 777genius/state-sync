@@ -134,6 +134,28 @@ describe('createIndexedDBBackend', () => {
 });
 
 describe('IndexedDB write completion', () => {
+  it('rolls back the first put when a later put throws synchronously', async () => {
+    const storage = createIndexedDBBackend<string>({
+      dbName: uniqueDbName('abort-synchronous'),
+      storeName: 'snapshots',
+    });
+    const original = {
+      snapshot: { revision: r('1'), data: 'before' },
+      metadata: { savedAt: 1, schemaVersion: 1, sizeBytes: 6, compressed: false },
+    };
+    await storage.saveWithMetadata(original);
+    // The first put can be scheduled before IndexedDB rejects the second
+    // non-cloneable value. The earlier put must not commit alone.
+    const invalidMetadata = { ...original.metadata, nonCloneable: () => 'invalid' };
+    await expect(
+      storage.saveWithMetadata({
+        snapshot: { revision: r('2'), data: 'after' },
+        metadata: invalidMetadata,
+      }),
+    ).rejects.toMatchObject({ name: 'DataCloneError' });
+    expect(await storage.loadWithMetadata()).toEqual(original);
+  });
+
   it('does not acknowledge save when a successful put is followed by abort', async () => {
     const dbName = uniqueDbName('abort-save');
     const storage = createIndexedDBBackend<string>({ dbName, storeName: 'snapshots' });
