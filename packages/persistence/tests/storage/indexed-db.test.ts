@@ -202,7 +202,9 @@ describe('IndexedDB write completion', () => {
         if (transaction.db.name === dbName) {
           request.addEventListener('success', () => {
             successfulRequests++;
-            if (successfulRequests === 2) transaction.abort();
+            if (successfulRequests === 2) {
+              transaction.abort();
+            }
           });
         }
         return request;
