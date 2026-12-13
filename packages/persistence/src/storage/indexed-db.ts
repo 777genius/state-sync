@@ -255,13 +255,18 @@ export function createIndexedDBBackend<T>(
 
   // Successful requests are provisional until their transaction commits.
   // Use one terminal observation for all writes, including multi-record saves.
-  function writeTransaction(db: IDBDatabase, write: (store: IDBObjectStore) => void): Promise<void> {
+  function writeTransaction(
+    db: IDBDatabase,
+    write: (store: IDBObjectStore) => void,
+  ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const tx = db.transaction(storeName, 'readwrite');
       let synchronousFailure: unknown;
       tx.oncomplete = () => resolve();
       tx.onabort = () =>
-        reject(synchronousFailure ?? tx.error ?? new DOMException('Transaction aborted', 'AbortError'));
+        reject(
+          synchronousFailure ?? tx.error ?? new DOMException('Transaction aborted', 'AbortError'),
+        );
       try {
         write(tx.objectStore(storeName));
       } catch (error) {

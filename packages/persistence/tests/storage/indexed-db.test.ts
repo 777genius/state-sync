@@ -187,62 +187,62 @@ describe('IndexedDB write completion', () => {
     expect(await storage.load()).toEqual({ revision: r('1'), data: 'before' });
   });
 
-  it.each(['saveWithMetadata', 'clear'] as const)(
-    'does not acknowledge %s when both requests succeed before the transaction aborts',
-    async (operation) => {
-      const dbName = uniqueDbName('abort-pair');
-      const storage = createIndexedDBBackend<string>({ dbName, storeName: 'snapshots' });
-      const original = {
-        snapshot: { revision: r('1'), data: 'before' },
-        metadata: { savedAt: 1, schemaVersion: 1, sizeBytes: 6, compressed: false },
-      };
-      await storage.saveWithMetadata(original);
-      let successfulRequests = 0;
-      const observe = (transaction: IDBTransaction, request: IDBRequest) => {
-        if (transaction.db.name === dbName) {
-          request.addEventListener('success', () => {
-            successfulRequests++;
-            if (successfulRequests === 2) {
-              transaction.abort();
-            }
-          });
-        }
-        return request;
-      };
-      const put = IDBObjectStore.prototype.put;
-      const remove = IDBObjectStore.prototype.delete;
-      const putSpy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
-        this: IDBObjectStore,
-        ...args: Parameters<IDBObjectStore['put']>
-      ) {
-        const request = put.apply(this, args);
-        observe(this.transaction, request);
-        return request;
-      });
-      const deleteSpy = vi.spyOn(IDBObjectStore.prototype, 'delete').mockImplementation(function (
-        this: IDBObjectStore,
-        ...args: Parameters<IDBObjectStore['delete']>
-      ) {
-        const request = remove.apply(this, args);
-        observe(this.transaction, request);
-        return request;
-      });
-      try {
-        const pending =
-          operation === 'clear'
-            ? storage.clear?.()
-            : storage.saveWithMetadata({
-                snapshot: { revision: r('2'), data: 'after' },
-                metadata: { ...original.metadata, savedAt: 2 },
-              });
-        expect(pending).toBeDefined();
-        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
-        expect(successfulRequests).toBe(2);
-      } finally {
-        putSpy.mockRestore();
-        deleteSpy.mockRestore();
+  it.each([
+    'saveWithMetadata',
+    'clear',
+  ] as const)('does not acknowledge %s when both requests succeed before the transaction aborts', async (operation) => {
+    const dbName = uniqueDbName('abort-pair');
+    const storage = createIndexedDBBackend<string>({ dbName, storeName: 'snapshots' });
+    const original = {
+      snapshot: { revision: r('1'), data: 'before' },
+      metadata: { savedAt: 1, schemaVersion: 1, sizeBytes: 6, compressed: false },
+    };
+    await storage.saveWithMetadata(original);
+    let successfulRequests = 0;
+    const observe = (transaction: IDBTransaction, request: IDBRequest) => {
+      if (transaction.db.name === dbName) {
+        request.addEventListener('success', () => {
+          successfulRequests++;
+          if (successfulRequests === 2) {
+            transaction.abort();
+          }
+        });
       }
-      expect(await storage.loadWithMetadata()).toEqual(original);
-    },
-  );
+      return request;
+    };
+    const put = IDBObjectStore.prototype.put;
+    const remove = IDBObjectStore.prototype.delete;
+    const putSpy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+      this: IDBObjectStore,
+      ...args: Parameters<IDBObjectStore['put']>
+    ) {
+      const request = put.apply(this, args);
+      observe(this.transaction, request);
+      return request;
+    });
+    const deleteSpy = vi.spyOn(IDBObjectStore.prototype, 'delete').mockImplementation(function (
+      this: IDBObjectStore,
+      ...args: Parameters<IDBObjectStore['delete']>
+    ) {
+      const request = remove.apply(this, args);
+      observe(this.transaction, request);
+      return request;
+    });
+    try {
+      const pending =
+        operation === 'clear'
+          ? storage.clear?.()
+          : storage.saveWithMetadata({
+              snapshot: { revision: r('2'), data: 'after' },
+              metadata: { ...original.metadata, savedAt: 2 },
+            });
+      expect(pending).toBeDefined();
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      expect(successfulRequests).toBe(2);
+    } finally {
+      putSpy.mockRestore();
+      deleteSpy.mockRestore();
+    }
+    expect(await storage.loadWithMetadata()).toEqual(original);
+  });
 });

@@ -758,7 +758,7 @@ describe('createRevisionSync', () => {
               enteredSecond();
               await secondGate;
             }
-            return { revision: r(String(revision)), data: 'v' + revision };
+            return { revision: r(String(revision)), data: `v${revision}` };
           },
         },
         applier: {
