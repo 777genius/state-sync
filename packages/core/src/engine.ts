@@ -137,6 +137,7 @@ export interface RevisionSyncHandle {
    *
    * Concurrent calls are coalesced: if a refresh is already in flight,
    * the new request is queued and executed once the current one completes.
+   * All joined callers await the actual refresh flight, including its trailing cycle.
    * If the handle is stopped, this is a no-op.
    *
    * @throws If the snapshot fetch or apply fails.
@@ -200,7 +201,7 @@ export function createRevisionSync<T>(options: RevisionSyncOptions<T>): Revision
   let unsubscribe: Unsubscribe | null = null;
   let started = false;
   let stopped = false;
-  let refreshInFlight = false;
+  let refreshFlight: Promise<void> | undefined;
   let refreshQueued = false;
   let throttledHandler: ThrottledHandler | null = null;
 
@@ -219,21 +220,27 @@ export function createRevisionSync<T>(options: RevisionSyncOptions<T>): Revision
     }
   }
 
-  async function refresh(): Promise<void> {
+  function refresh(): Promise<void> {
     if (stopped) {
       logger?.debug('[state-sync] refresh skipped (stopped)', { topic });
-      return;
+      return Promise.resolve();
     }
-    if (refreshInFlight) {
+    if (refreshFlight) {
       logger?.debug('[state-sync] refresh coalesced (in-flight)', { topic });
       refreshQueued = true;
-      return;
+      return refreshFlight;
     }
 
     logger?.debug('[state-sync] refresh started', { topic });
+    // Publish the flight before invoking any caller-controlled provider.
+    const flight = Promise.resolve().then(runRefresh);
+    refreshFlight = flight;
+    return flight;
+  }
 
-    refreshInFlight = true;
+  async function runRefresh(): Promise<void> {
     try {
+      if (stopped) return;
       do {
         refreshQueued = false;
         let alreadyEmitted = false;
@@ -296,7 +303,9 @@ export function createRevisionSync<T>(options: RevisionSyncOptions<T>): Revision
         }
       } while (refreshQueued && !stopped);
     } finally {
-      refreshInFlight = false;
+      // Retire the flight in the same turn as the final loop decision.
+      // A later microtask must start a fresh read, not join a completed loop.
+      refreshFlight = undefined;
     }
   }
 
@@ -383,7 +392,14 @@ export function createRevisionSync<T>(options: RevisionSyncOptions<T>): Revision
       }, throttling);
 
       try {
-        unsubscribe = await subscriber.subscribe(handleInvalidation);
+        const subscription = await subscriber.subscribe(handleInvalidation);
+        // stop() may have run while the transport was still subscribing.
+        // Release that exact late subscription instead of publishing a new owner.
+        if (stopped) {
+          subscription();
+          return;
+        }
+        unsubscribe = subscription;
         logger?.debug('[state-sync] subscribed', { topic });
       } catch (err) {
         started = false;
